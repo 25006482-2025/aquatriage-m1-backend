@@ -35,7 +35,6 @@ async def triage(
     latitude: str = Form("0.0"),
     longitude: str = Form("0.0")
 ):
-    # 1. Gemini 识别门牌号
     photo_bytes = await doorSign.read()
     ocr_prompt = (
         "Extract location info from this Universiti Malaya door sign. "
@@ -51,12 +50,12 @@ async def triage(
     )
     ocr_data = clean_json(ocr_resp.text)
 
-    # 2. 抽取视频关键帧并用 Qwen 2.5 VL 分析漏水与水损
     with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
         tmp.write(await faultVideo.read())
         tmp_path = tmp.name
 
     cap = cv2.VideoCapture(tmp_path)
+        
     ret, frame = cap.read()
     cap.release()
     os.remove(tmp_path)
@@ -94,11 +93,18 @@ async def triage(
         raw_content = hf_res.get("choices", [{}])[0].get("message", {}).get("content", "{}")
         leak_data = clean_json(raw_content)
 
-    # 3. 严格对应 AiDetectionResult.java 的 10 个 @SerializedName 字段返回
     is_leaking = bool(leak_data.get("leaking", True))
     litres = float(leak_data.get("estimatedLitresPerDay", 50.0)) if is_leaking else 0.0
 
     return {
         "locationId": str(ocr_data.get("locationId", "UM-LOC-001")),
         "faculty": str(ocr_data.get("faculty", "Faculty of Computer Science & IT")),
-        "building
+        "building": str(ocr_data.get("building", "Block A")),
+        "room": str(ocr_data.get("room", "Unknown Room")),
+        "category": str(leak_data.get("category", "Dripping Tap")),
+        "flowClass": str(leak_data.get("flowClass", "Slow Drip")),
+        "estimatedLitresPerDay": litres,
+        "receivingDepartment": str(ocr_data.get("receivingDepartment", "JPPHB")),
+        "description": str(leak_data.get("description", "Water leak detected in fixture.")),
+        "leaking": is_leaking
+    }
