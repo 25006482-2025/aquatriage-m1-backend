@@ -47,7 +47,7 @@ async def triage(
     ocr_data = {}
     try:
         ocr_resp = gemini_client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=[
                 types.Part.from_bytes(
                     data=photo_bytes,
