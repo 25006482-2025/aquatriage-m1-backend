@@ -1,9 +1,7 @@
 import os
 import json
-import base64
 import tempfile
 import cv2
-import requests
 from fastapi import FastAPI, UploadFile, File, Form
 from google import genai
 from google.genai import types
@@ -11,8 +9,8 @@ from google.genai import types
 app = FastAPI()
 
 gemini_client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-HF_TOKEN = os.environ.get("HF_TOKEN")
-HF_MODEL_URL = "https://router.huggingface.co/v1/chat/completions"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+
 
 def clean_json(text: str) -> dict:
     if not text:
@@ -25,8 +23,9 @@ def clean_json(text: str) -> dict:
     try:
         return json.loads(text.strip())
     except Exception as e:
-        print("clean_json failed:", e, "RAW:", text[:300])
+        print("[clean_json ERROR]", repr(e), "RAW:", repr(text[:300]))
         return {}
+
 
 def guess_mime(filename: str, content_type: str, default: str) -> str:
     ct = (content_type or "").lower().strip()
@@ -43,16 +42,18 @@ def guess_mime(filename: str, content_type: str, default: str) -> str:
         return "video/mp4"
     return default
 
+
 @app.get("/")
 def health_check():
     return {"status": "AquaTriage Module 1 Backend is running"}
+
 
 @app.post("/v1/report/triage")
 async def triage(
     doorSign: UploadFile = File(...),
     faultVideo: UploadFile = File(...),
     latitude: str = Form("0.0"),
-    longitude: str = Form("0.0")
+    longitude: str = Form("0.0"),
 ):
     # 1. Gemini 识别门牌号
     photo_bytes = await doorSign.read()
@@ -70,20 +71,20 @@ async def triage(
         )
         try:
             ocr_resp = gemini_client.models.generate_content(
-                model="gemini-3.5-flash-lite",
+                model=GEMINI_MODEL,
                 contents=[
                     types.Part.from_bytes(data=photo_bytes, mime_type=door_mime),
-                    ocr_prompt
-                ]
+                    ocr_prompt,
+                ],
             )
-            print("[GEMINI RAW]", repr(ocr_resp.text))
+            print("[GEMINI OCR RAW]", repr(ocr_resp.text))
             ocr_data = clean_json(ocr_resp.text)
         except Exception as e:
-            print("[GEMINI ERROR]", repr(e))
+            print("[GEMINI OCR ERROR]", repr(e))
     else:
         print("[DOOR SKIPPED] invalid mime or empty bytes")
 
-    # 2. 抽取视频中间帧并用 Qwen 2.5 VL 分析漏水与水损
+    # 2. 抽取视频中间帧并用 Gemini 分析漏水与水损
     video_bytes = await faultVideo.read()
     video_mime = guess_mime(faultVideo.filename, faultVideo.content_type, "video/mp4")
     print(f"[VIDEO] filename={faultVideo.filename}, mime={video_mime}, bytes={len(video_bytes)}")
@@ -105,44 +106,28 @@ async def triage(
             print(f"[VIDEO FRAME] total={total_frames}, read_ok={ret}")
 
             if ret and frame is not None:
-                _, img_encoded = cv2.imencode(".jpg", frame)
-                frame_b64 = base64.b64encode(img_encoded.tobytes()).decode()
-
-                hf_payload = {
-                    "model": "Qwen/Qwen2.5-VL-7B-Instruct",
-                    "messages": [{
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": (
-                                    "Analyze this image for water or plumbing leaks. "
-                                    "If no water fault or leak is clearly visible, set category to \"\", flowClass to \"\", "
-                                    "estimatedLitresPerDay to 0.0, leaking to false, and description to \"\". "
-                                    "Do NOT invent a leak if none is visible. "
-                                    "Return strict JSON only with exact keys: "
-                                    "{\"category\": \"\", \"flowClass\": \"\", \"estimatedLitresPerDay\": 0.0, \"leaking\": false, \"description\": \"\"}"
-                                )
-                            },
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{frame_b64}"}}
-                        ]
-                    }],
-                    "max_tokens": 300
-                }
-
-                resp = requests.post(
-                    HF_MODEL_URL,
-                    headers={"Authorization": f"Bearer {HF_TOKEN}", "Content-Type": "application/json"},
-                    json=hf_payload,
-                    timeout=45
-                )
-                print(f"[HF STATUS] {resp.status_code} BODY={resp.text[:500]}")
-                if resp.ok:
-                    hf_res = resp.json()
-                    raw_content = hf_res.get("choices", [{}])[0].get("message", {}).get("content", "{}")
-                    leak_data = clean_json(raw_content)
+                encode_ok, img_encoded = cv2.imencode(".jpg", frame)
+                if encode_ok:
+                    frame_bytes = img_encoded.tobytes()
+                    leak_prompt = (
+                        "Analyze this image for water or plumbing leaks. "
+                        "If no water fault or leak is clearly visible, set category to \"\", flowClass to \"\", "
+                        "estimatedLitresPerDay to 0.0, leaking to false, and description to \"\". "
+                        "Do NOT invent a leak if none is visible. "
+                        "Return strict JSON only with exact keys: "
+                        "{\"category\": \"\", \"flowClass\": \"\", \"estimatedLitresPerDay\": 0.0, \"leaking\": false, \"description\": \"\"}"
+                    )
+                    leak_resp = gemini_client.models.generate_content(
+                        model=GEMINI_MODEL,
+                        contents=[
+                            types.Part.from_bytes(data=frame_bytes, mime_type="image/jpeg"),
+                            leak_prompt,
+                        ],
+                    )
+                    print("[GEMINI LEAK RAW]", repr(leak_resp.text))
+                    leak_data = clean_json(leak_resp.text)
         except Exception as e:
-            print("[HF ERROR]", repr(e))
+            print("[GEMINI LEAK ERROR]", repr(e))
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 os.remove(tmp_path)
@@ -157,7 +142,10 @@ async def triage(
     except (TypeError, ValueError):
         litres = 0.0
 
-    has_location = bool(str(ocr_data.get("locationId") or "").strip() or str(ocr_data.get("room") or "").strip())
+    has_location = bool(
+        str(ocr_data.get("locationId") or "").strip()
+        or str(ocr_data.get("room") or "").strip()
+    )
 
     return {
         "locationId": str(ocr_data.get("locationId") or "").strip(),
@@ -169,5 +157,5 @@ async def triage(
         "estimatedLitresPerDay": litres,
         "receivingDepartment": str(ocr_data.get("receivingDepartment") or "JPPHB") if has_location else "",
         "description": str(leak_data.get("description") or "").strip(),
-        "leaking": is_leaking
+        "leaking": is_leaking,
     }
