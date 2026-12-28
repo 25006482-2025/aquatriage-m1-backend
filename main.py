@@ -24,8 +24,24 @@ def clean_json(text: str) -> dict:
             text = text.rsplit("```", 1)[0]
     try:
         return json.loads(text.strip())
-    except Exception:
+    except Exception as e:
+        print("clean_json failed:", e, "RAW:", text[:300])
         return {}
+
+def guess_mime(filename: str, content_type: str, default: str) -> str:
+    ct = (content_type or "").lower().strip()
+    if ct and ct != "application/octet-stream":
+        return ct
+    fn = (filename or "").lower()
+    if fn.endswith(".png"):
+        return "image/png"
+    if fn.endswith(".webp"):
+        return "image/webp"
+    if fn.endswith((".jpg", ".jpeg")):
+        return "image/jpeg"
+    if fn.endswith(".mp4"):
+        return "video/mp4"
+    return default
 
 @app.get("/")
 def health_check():
@@ -38,9 +54,10 @@ async def triage(
     latitude: str = Form("0.0"),
     longitude: str = Form("0.0")
 ):
-    # 1. Gemini 识别门牌号（看不出门牌或文件不是图片时，必须返回空字符串）
+    # 1. Gemini 识别门牌号
     photo_bytes = await doorSign.read()
-    door_mime = doorSign.content_type or ""
+    door_mime = guess_mime(doorSign.filename, doorSign.content_type, "image/jpeg")
+    print(f"[DOOR] filename={doorSign.filename}, mime={door_mime}, bytes={len(photo_bytes)}")
     ocr_data = {}
 
     if door_mime.startswith("image/") and photo_bytes:
@@ -55,20 +72,21 @@ async def triage(
             ocr_resp = gemini_client.models.generate_content(
                 model="gemini-3.5-flash-lite",
                 contents=[
-                    types.Part.from_bytes(
-                        data=photo_bytes,
-                        mime_type=door_mime,
-                    ),
+                    types.Part.from_bytes(data=photo_bytes, mime_type=door_mime),
                     ocr_prompt
                 ]
             )
+            print("[GEMINI RAW]", ocr_resp.text)
             ocr_data = clean_json(ocr_resp.text)
         except Exception as e:
-            print("Gemini OCR error:", e)
+            print("[GEMINI ERROR]", repr(e))
+    else:
+        print("[DOOR SKIPPED] invalid mime or empty bytes")
 
-    # 2. 抽取视频关键帧并用 Qwen 2.5 VL 分析漏水与水损
+    # 2. 抽取视频中间帧并用 Qwen 2.5 VL 分析漏水与水损
     video_bytes = await faultVideo.read()
-    video_mime = faultVideo.content_type or ""
+    video_mime = guess_mime(faultVideo.filename, faultVideo.content_type, "video/mp4")
+    print(f"[VIDEO] filename={faultVideo.filename}, mime={video_mime}, bytes={len(video_bytes)}")
     leak_data = {}
 
     if video_mime.startswith("video/") and video_bytes:
@@ -79,8 +97,12 @@ async def triage(
                 tmp_path = tmp.name
 
             cap = cv2.VideoCapture(tmp_path)
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            if total_frames > 2:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, total_frames // 2)
             ret, frame = cap.read()
             cap.release()
+            print(f"[VIDEO FRAME] total={total_frames}, read_ok={ret}")
 
             if ret and frame is not None:
                 _, img_encoded = cv2.imencode(".jpg", frame)
@@ -108,21 +130,26 @@ async def triage(
                     "max_tokens": 300
                 }
 
-                hf_res = requests.post(
+                resp = requests.post(
                     HF_MODEL_URL,
                     headers={"Authorization": f"Bearer {HF_TOKEN}", "Content-Type": "application/json"},
                     json=hf_payload,
                     timeout=45
-                ).json()
-                raw_content = hf_res.get("choices", [{}])[0].get("message", {}).get("content", "{}")
-                leak_data = clean_json(raw_content)
+                )
+                print(f"[HF STATUS] {resp.status_code} BODY={resp.text[:500]}")
+                if resp.ok:
+                    hf_res = resp.json()
+                    raw_content = hf_res.get("choices", [{}])[0].get("message", {}).get("content", "{}")
+                    leak_data = clean_json(raw_content)
         except Exception as e:
-            print("HF VL error:", e)
+            print("[HF ERROR]", repr(e))
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 os.remove(tmp_path)
+    else:
+        print("[VIDEO SKIPPED] invalid mime or empty bytes")
 
-    # 3. 严格对应 AiDetectionResult.java 的 10 个 @SerializedName 字段（兜底全部为空/False/0）
+    # 3. 严格对应 AiDetectionResult.java 的 10 个字段
     category = str(leak_data.get("category") or "").strip()
     is_leaking = bool(leak_data.get("leaking", False)) if category else False
     try:
