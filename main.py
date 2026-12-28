@@ -12,7 +12,7 @@ app = FastAPI()
 
 gemini_client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 HF_TOKEN = os.environ.get("HF_TOKEN")
-HF_MODEL_URL = "https://router.huggingface.co/hf-inference/models/Qwen/Qwen2.5-VL-7B-Instruct/v1/chat/completions"
+HF_MODEL_URL = "https://router.huggingface.co/v1/chat/completions"
 
 def clean_json(text: str) -> dict:
     if not text:
@@ -76,7 +76,7 @@ async def triage(
                     ocr_prompt
                 ]
             )
-            print("[GEMINI RAW]", ocr_resp.text)
+            print("[GEMINI RAW]", repr(ocr_resp.text))
             ocr_data = clean_json(ocr_resp.text)
         except Exception as e:
             print("[GEMINI ERROR]", repr(e))
